@@ -247,20 +247,50 @@ def _xdotool_click(x: int, y: int):
 # 这个差值不等于顶栏真实高度，点击会纵向偏移。
 _WIDGET_RECT_JS = """
 (function(){
+    function rectOf(el){
+        if (!el) return null;
+        var r = el.getBoundingClientRect();
+        if (!r.width || !r.height) return null;
+        return {x: r.x, y: r.y, w: r.width, h: r.height,
+                ih: window.innerHeight, iw: window.innerWidth};
+    }
     var w = document.querySelector('.cf-turnstile');
-    var f = null;
     var frames = document.querySelectorAll('iframe');
     for (var i = 0; i < frames.length; i++) {
-        if (frames[i].src && frames[i].src.includes('challenges.cloudflare.com')) { f = frames[i]; break; }
+        if (frames[i].src && frames[i].src.includes('challenges.cloudflare.com')) {
+            var fr = rectOf(frames[i]);
+            if (fr) return fr;
+        }
     }
-    var el = f || w;
-    if (!el) return null;
-    el.scrollIntoView({block:'center'});
-    var r = el.getBoundingClientRect();
-    if (!r.width || !r.height) return null;
-    return {x: r.x, y: r.y, w: r.width, h: r.height,
-            ih: window.innerHeight, iw: window.innerWidth,
-            scrollY: window.pageYOffset || 0};
+    var wr = rectOf(w);
+    if (wr) return wr;
+    var inp = document.querySelector('input[name="cf-turnstile-response"]');
+    var el = inp;
+    for (var j = 0; j < 6 && el; j++) {
+        el = el.parentElement;
+        var pr = rectOf(el);
+        if (pr && pr.h >= 40 && pr.h <= 200) return pr;
+    }
+    return null;
+})()
+"""
+
+_DIAG_JS = """
+(function(){
+    var w = document.querySelector('.cf-turnstile');
+    var frames = document.querySelectorAll('iframe');
+    var info = [];
+    for (var i = 0; i < frames.length; i++) {
+        var r = frames[i].getBoundingClientRect();
+        info.push((frames[i].src || '').slice(0, 60) + ' ' +
+                  Math.round(r.width) + 'x' + Math.round(r.height) +
+                  '@' + Math.round(r.x) + ',' + Math.round(r.y));
+    }
+    var wr = w ? w.getBoundingClientRect() : null;
+    return 'widget=' + (wr ? Math.round(wr.width) + 'x' + Math.round(wr.height) +
+           '@' + Math.round(wr.x) + ',' + Math.round(wr.y) : 'none') +
+           ' iframes=[' + info.join(' | ') + ']' +
+           ' inner=' + window.innerWidth + 'x' + window.innerHeight;
 })()
 """
 
@@ -317,8 +347,21 @@ def _window_rect(sb):
 
 def _click_turnstile_checkbox(sb, attempt=0) -> bool:
     _ensure_connected(sb, "rect 点击前")
-    rect = sb.execute_script(_WIDGET_RECT_JS)
+    rect = None
+    for _ in range(5):
+        try:
+            rect = sb.execute_script(_WIDGET_RECT_JS)
+        except Exception as e:
+            print(f"⚠️ 量 widget 异常: {e}")
+            _ensure_connected(sb, "量 widget 异常后")
+        if rect:
+            break
+        time.sleep(2)
     if not rect:
+        try:
+            print("🔎 诊断:", sb.execute_script(_DIAG_JS))
+        except Exception as e:
+            print(f"⚠️ 诊断异常: {e}")
         print("⚠️ 未量到 Turnstile widget 位置")
         return False
     time.sleep(0.8)
