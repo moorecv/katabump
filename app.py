@@ -310,8 +310,7 @@ _DIAG_JS = """
 def _screen_shot(name):
     """全屏截图（含浏览器顶栏），用来核对物理点击到底落在哪。失败不报错。"""
     try:
-        import pyautogui
-        pyautogui.screenshot(name)
+        subprocess.run(["scrot", "-o", name], timeout=10, check=True)
         print(f"📸 全屏截图已存 {name}")
     except Exception as e:
         print(f"⚠️ 全屏截图失败({e})")
@@ -427,11 +426,14 @@ def handle_turnstile(sb) -> bool:
 
         # 三种点击方式轮换：按 widget 实际位置物理点复选框（flexible 宽度
         # 下最准）、uc_gui_click_captcha 自动识别、uc_gui_click_cf 专点复选框
-        method = ["rect", "rect", "rect", "uc_gui_click_captcha", "rect", "uc_gui_click_cf"][attempt % 6]
+        method = ["rect", "cdp_solve", "rect", "cdp_solve", "uc_gui_click_captcha", "cdp_solve"][attempt % 6]
         print(f"🖱️ 第 {attempt + 1} 次点击方式: {method}...")
         try:
             if method == "rect":
                 _click_turnstile_checkbox(sb, attempt)
+            elif method == "cdp_solve":
+                # SeleniumBase CDP 模式的验证码点击（CDP 鼠标事件，不用物理坐标）
+                sb.cdp.solve_captcha()
             else:
                 getattr(sb, method)()
         except Exception as e:
