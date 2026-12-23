@@ -128,6 +128,7 @@ _WININFO_JS = """
     return {
         sx: window.screenX || 0,
         sy: window.screenY || 0,
+        ow: window.outerWidth,
         oh: window.outerHeight,
         ih: window.innerHeight
     };
@@ -221,48 +222,197 @@ def _activate_window():
     except Exception:
         pass
 
-# def _xdotool_click(x: int, y: int):
-#     _activate_window()
-#     try:
-#         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-#         time.sleep(0.15)
-#         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
-#     except Exception:
-#         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+def _xdotool_click(x: int, y: int):
+    try:
+        import pyautogui
+        pyautogui.moveTo(x, y, duration=0.25)
+        time.sleep(0.15)
+        pyautogui.click()
+        return
+    except Exception as e:
+        print(f"⚠️ pyautogui 点击失败({e})，改用 xdotool")
+    _activate_window()
+    try:
+        subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(0.15)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception:
+        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+
+# Turnstile 是 data-size="flexible"，宽度随容器变（2026-12-23 失败截图实测：
+# widget 撑满整行、复选框在最左侧 x≈20）。直接量 iframe 实际位置点左侧复选框。
+# 坐标换算照抄 SeleniumBase get_gui_element_position 的底边锚定公式：
+#   screen_y = window_y + window_height - innerHeight + element_y - scroll
+# 旧版用 outerHeight-innerHeight 当浏览器顶栏高度，在无窗口管理器的 Xvfb 里
+# 这个差值不等于顶栏真实高度，点击会纵向偏移。
+_WIDGET_RECT_JS = """
+(function(){
+    var w = document.querySelector('.cf-turnstile');
+    var f = null;
+    var frames = document.querySelectorAll('iframe');
+    for (var i = 0; i < frames.length; i++) {
+        if (frames[i].src && frames[i].src.includes('challenges.cloudflare.com')) { f = frames[i]; break; }
+    }
+    var el = f || w;
+    if (!el) return null;
+    el.scrollIntoView({block:'center'});
+    var r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {x: r.x, y: r.y, w: r.width, h: r.height,
+            ih: window.innerHeight, iw: window.innerWidth,
+            scrollY: window.pageYOffset || 0};
+})()
+"""
+
+def _screen_shot(name):
+    """全屏截图（含浏览器顶栏），用来核对物理点击到底落在哪。失败不报错。"""
+    try:
+        import pyautogui
+        pyautogui.screenshot(name)
+        print(f"📸 全屏截图已存 {name}")
+    except Exception as e:
+        print(f"⚠️ 全屏截图失败({e})")
+
+def _ensure_connected(sb, where=""):
+    """上一轮物理点击（本脚本的 disconnect 或 uc_gui_click_* 内部断开）
+    可能没把 chromedriver 接回来：execute_script 走 CDP 还能跑，但
+    get_window_rect 等 WebDriver 调用会打到已死的旧端口报
+    Connection refused（2026-12-23 实测 rect 调用异常）。
+    用之前先确认连接，断了就 reconnect。"""
+    try:
+        connected = sb.is_connected()
+    except Exception:
+        connected = True  # 老版本没有 is_connected 就不瞎折腾
+    if connected:
+        return True
+    print(f"🔌 chromedriver 已断开（{where}），先 reconnect...")
+    try:
+        sb.reconnect(1)
+    except Exception as e:
+        print(f"⚠️ reconnect 异常: {e}")
+        return False
+    try:
+        return bool(sb.is_connected())
+    except Exception:
+        return True
+
+def _window_rect(sb):
+    """量窗口位置：先确保连接；get_window_rect 仍失败就重连重试一次；
+    还不行用页面内 JS 坐标兜底（screenX/screenY/outerHeight 与
+    WebDriver 的 x/y/height 等价，底边锚定公式照样成立），
+    绝不让量窗口这一步抛错跳过整次点击。"""
+    _ensure_connected(sb, "量窗口前")
+    try:
+        return sb.driver.get_window_rect()
+    except Exception as e:
+        print(f"⚠️ get_window_rect 失败({e})，reconnect 后重试")
+    try:
+        sb.reconnect(1)
+        return sb.driver.get_window_rect()
+    except Exception as e:
+        print(f"⚠️ get_window_rect 重试仍失败({e})，改用 JS 窗口坐标兜底")
+    wi = sb.execute_script(_WININFO_JS) or {}
+    return {"x": wi.get("sx", 0), "y": wi.get("sy", 0),
+            "width": wi.get("ow", 1920), "height": wi.get("oh", 1080)}
+
+def _click_turnstile_checkbox(sb, attempt=0) -> bool:
+    _ensure_connected(sb, "rect 点击前")
+    rect = sb.execute_script(_WIDGET_RECT_JS)
+    if not rect:
+        print("⚠️ 未量到 Turnstile widget 位置")
+        return False
+    time.sleep(0.8)
+    rect = sb.execute_script(_WIDGET_RECT_JS) or rect
+    win = _window_rect(sb)
+    # 复选框中心约在 widget 左边缘 +20px、纵向居中（截图实测）
+    cx = int(win["x"] + rect["x"] + 20)
+    cy = int(win["y"] + win["height"] - rect["ih"] + rect["y"] + rect["h"] / 2)
+    print(f"📍 窗口 {win['width']}x{win['height']} @({win['x']},{win['y']}) "
+          f"视口 {rect['iw']:.0f}x{rect['ih']:.0f} widget {rect['w']:.0f}x{rect['h']:.0f} "
+          f"@({rect['x']:.0f},{rect['y']:.0f}) -> 物理点击复选框 ({cx},{cy})")
+    # 点击前先把鼠标移到复选框上留一张全屏图，核对落点
+    try:
+        import pyautogui
+        pyautogui.moveTo(cx, cy, duration=0.4)
+        time.sleep(0.3)
+        _screen_shot(f"turnstile_aim_{attempt}.png")
+    except Exception as e:
+        print(f"⚠️ 移鼠标/截图异常: {e}")
+    # 关键：物理点击前断开 chromedriver（SeleniumBase uc_gui_click_* 内部
+    # 也是这么做的）。带着驱动连接点，Turnstile 能感知自动化并直接重置
+    # 为未勾选状态（失败截图就是未勾、无报错的样子）。
+    disconnected = False
+    try:
+        sb.disconnect()
+        disconnected = True
+    except Exception as e:
+        print(f"⚠️ disconnect 异常，继续点击: {e}")
+    try:
+        time.sleep(0.5)
+        _xdotool_click(cx, cy)
+        time.sleep(3)  # 断开状态下多等一会儿，让验证先跑起来
+        _screen_shot(f"turnstile_clicked_{attempt}.png")
+    finally:
+        if disconnected:
+            try:
+                sb.reconnect(2)
+            except Exception as e:
+                print(f"⚠️ reconnect 异常: {e}")
+            _ensure_connected(sb, "rect 点击后")
+    return True
 
 #  人机验证处理（使用 SeleniumBase 内置 uc_gui_click_captcha）
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    time.sleep(2)
+    # 先多等一会儿：干净节点经常静默通过，不用点
+    for _ in range(10):
+        if sb.execute_script(_SOLVED_JS):
+            print("✅ 已静默通过")
+            return True
+        time.sleep(1)
 
     # 检查是否已静默通过
     if sb.execute_script(_SOLVED_JS):
         print("✅ 已静默通过")
         return True
 
-    # 尝试展开 Turnstile（防止被父容器 overflow:hidden 裁剪）
-    for _ in range(3):
-        try: sb.execute_script(_EXPAND_JS)
-        except Exception: pass
-        time.sleep(0.5)
+    # 不再注入 _EXPAND_JS：2026-12-23 失败截图证明它把父容器 minWidth
+    # 撑成 max-content，页面出现横向滚动条、右侧被裁，还改动 widget DOM。
+    # widget 本来就完整可见（撑满整行），不需要展开。
 
     # 使用 SeleniumBase 内置 uc_gui_click_captcha 处理 Turnstile
     # 该方法自动完成：检测验证码类型 → 定位 iframe → 计算坐标 → PyAutoGUI 平滑点击
     for attempt in range(6):
+        _ensure_connected(sb, f"第 {attempt + 1} 次尝试前")
         if sb.execute_script(_SOLVED_JS):
             print(f"✅ Turnstile 通过（第 {attempt} 次尝试）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
+        # 三种点击方式轮换：按 widget 实际位置物理点复选框（flexible 宽度
+        # 下最准）、uc_gui_click_captcha 自动识别、uc_gui_click_cf 专点复选框
+        method = ["rect", "uc_gui_click_captcha", "uc_gui_click_cf"][attempt % 3]
+        print(f"🖱️ 第 {attempt + 1} 次点击方式: {method}...")
         try:
-            sb.uc_gui_click_captcha()
+            if method == "rect":
+                _click_turnstile_checkbox(sb, attempt)
+            else:
+                getattr(sb, method)()
         except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 调用异常: {e}")
+            print(f"⚠️ {method} 调用异常: {e}")
+        # uc_gui_click_* 内部会断开 chromedriver，可能没接回来；
+        # 等结果前先确认连接，免得后面全打到死端口上。
+        _ensure_connected(sb, f"{method} 后")
 
-        # 等待验证结果（最多 8 秒）
-        for _ in range(16):
+        # 等待验证结果（最多 15 秒，机房 IP 验证慢）
+        for _ in range(30):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
+            try:
+                solved = sb.execute_script(_SOLVED_JS)
+            except Exception as e:
+                print(f"⚠️ 查验证结果异常({e})，reconnect 后继续等")
+                _ensure_connected(sb, "查验证结果时")
+                continue
+            if solved:
                 print(f"✅ Turnstile 通过（第 {attempt + 1} 次尝试）")
                 return True
 
@@ -275,6 +425,16 @@ def handle_turnstile(sb) -> bool:
 def login(sb) -> bool:
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
     sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
+    # 窗口最大化并贴到屏幕左上角：失败截图里窗口只有 1280 宽没最大化，
+    # 物理点击坐标容易偏。Xvfb 屏幕是 1920x1080。
+    try:
+        sb.set_window_position(0, 0)
+        sb.set_window_size(1920, 1080)
+        sb.maximize_window()
+        win = sb.driver.get_window_rect()
+        print(f"🪟 窗口已设为 {win['width']}x{win['height']} @({win['x']},{win['y']})")
+    except Exception as e:
+        print(f"⚠️ 设置窗口大小异常，继续: {e}")
     time.sleep(8)
 
     # 先等待 Cloudflare 验证通过（最多等 30 秒）
@@ -610,20 +770,31 @@ def _check_renew_result(sb):
         else:
             send_tg_message("ℹ️", "续期操作已执行", alert_text)
     else:
-        print("ℹ️ 未检测到明确的提示框，可能续期操作未生效")
-        send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
+        global RENEW_FAILED
+        RENEW_FAILED = True
+        print("❌ 未检测到明确的提示框，续期可能未生效（模态框验证未过？）")
+        sb.save_screenshot("renew_no_alert.png")
+        send_tg_message("❌", "续期无明确结果提示，可能未生效", "未检测到明确提示")
 
+
+RENEW_FAILED = False
 
 def renew_server(sb):
     """登录成功后调用：自动进入详情页 -> Renew -> ALTCHA -> 提交"""
+    global RENEW_FAILED
     print("\n" + "#" * 25)
     print("  开始自动续期流程")
     print("#" * 25)
 
     if not _goto_server_detail(sb):
+        # 没找到服务器/See 链接：可能已到期被删，绝不能静默报成功
+        RENEW_FAILED = True
+        send_tg_message("❌", "未找到服务器，续期未执行（可能已到期删除）", "")
         return
 
     if not _open_renew_modal(sb):
+        RENEW_FAILED = True
+        send_tg_message("❌", "Renew 按钮/模态框未找到，续期未执行", "")
         return
 
     # altcha_ok = _solve_altcha(sb)
@@ -714,7 +885,7 @@ def main():
                 print(f"\n❌ 账号 {acct['email']} 登录失败，终止后续续期操作。")
                 send_tg_message("❌", "登录失败", "未知")
 
-    if login_failed:
+    if login_failed or RENEW_FAILED:
         raise SystemExit(1)
 
 if __name__ == "__main__":
